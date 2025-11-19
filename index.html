@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>True Color Earth Viewer</title>
+    <style>
+        body, html {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background-color: #000000;
+            font-family: 'Segoe UI', sans-serif;
+        }
+
+        #canvas-container {
+            width: 100%;
+            height: 100vh;
+            display: block;
+        }
+
+        /* 上传按钮区域 */
+        #loader-ui {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            text-align: center;
+            z-index: 10;
+            background: rgba(30, 30, 30, 0.8);
+            backdrop-filter: blur(12px);
+            padding: 40px 60px;
+            border-radius: 16px;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            box-shadow: 0 10px 40px rgba(0,0,0,0.5);
+            transition: opacity 0.5s;
+        }
+
+        h2 {
+            color: #fff;
+            font-weight: 400;
+            margin: 0 0 20px 0;
+            letter-spacing: 1px;
+            font-size: 18px;
+            text-transform: uppercase;
+        }
+
+        .upload-btn {
+            background: #fff;
+            color: #000;
+            padding: 12px 30px;
+            border: none;
+            border-radius: 30px;
+            font-size: 14px;
+            font-weight: 700;
+            cursor: pointer;
+            letter-spacing: 1px;
+            transition: all 0.2s;
+        }
+
+        .upload-btn:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 5px 15px rgba(255, 255, 255, 0.2);
+        }
+
+        #file-input {
+            display: none;
+        }
+
+        #ui-tips {
+            position: absolute;
+            bottom: 30px;
+            width: 100%;
+            text-align: center;
+            color: rgba(255, 255, 255, 0.4);
+            font-size: 12px;
+            letter-spacing: 2px;
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="loader-ui">
+        <h2>Upload Texture</h2>
+        <button class="upload-btn" onclick="document.getElementById('file-input').click()">SELECT IMAGE</button>
+        <input type="file" id="file-input" accept="image/*">
+    </div>
+
+    <div id="ui-tips">DRAG TO ROTATE · SCROLL TO ZOOM</div>
+    <div id="canvas-container"></div>
+
+    <!-- 大气层光晕 Shader (调整为中性色，不再是强蓝) -->
+    <script type="x-shader/x-vertex" id="vertexShader">
+        varying vec3 vNormal;
+        void main() {
+            vNormal = normalize(normalMatrix * normal);
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+    </script>
+
+    <script type="x-shader/x-fragment" id="fragmentShader">
+        varying vec3 vNormal;
+        void main() {
+            // 计算边缘
+            float intensity = pow(0.7 - dot(vNormal, vec3(0, 0, 1.0)), 3.0);
+            // 颜色设置为极淡的蓝白色，通用性强，不会破坏原图色调
+            gl_FragColor = vec4(0.8, 0.9, 1.0, 0.5) * intensity * 1.5;
+        }
+    </script>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+        // --- 基础场景 ---
+        const container = document.getElementById('canvas-container');
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x000000); // 纯黑背景
+
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.set(0, 0, 16);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        // 使用 sRGB 颜色空间，确保你上传的图片颜色还原准确
+        renderer.outputColorSpace = THREE.SRGBColorSpace; 
+        container.appendChild(renderer.domElement);
+
+        const controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.05;
+        controls.autoRotate = true;
+        controls.autoRotateSpeed = 1.0;
+
+        // --- 灯光设置 (旨在还原原色) ---
+        // 1. 环境光：提供基础照明，防止背光面全黑
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+        scene.add(ambientLight);
+
+        // 2. 主光源：模拟太阳，纯白光
+        const sunLight = new THREE.DirectionalLight(0xffffff, 1.5);
+        sunLight.position.set(5, 3, 10);
+        scene.add(sunLight);
+
+        // --- 地球组 ---
+        const earthGroup = new THREE.Group();
+        scene.add(earthGroup);
+
+        // 初始占位网格
+        const placeholderGeo = new THREE.SphereGeometry(5, 32, 32);
+        const placeholderMat = new THREE.MeshBasicMaterial({ color: 0x333333, wireframe: true });
+        const placeholder = new THREE.Mesh(placeholderGeo, placeholderMat);
+        earthGroup.add(placeholder);
+
+        let earthMesh, atmosphereMesh;
+
+        // --- 处理上传 ---
+        const fileInput = document.getElementById('file-input');
+        const loaderUI = document.getElementById('loader-ui');
+
+        fileInput.addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+
+            const reader = new FileReader();
+            reader.onload = (event) => {
+                createEarth(event.target.result);
+                // 隐藏 UI
+                loaderUI.style.opacity = '0';
+                setTimeout(() => loaderUI.style.display = 'none', 500);
+            };
+            reader.readAsDataURL(file);
+        });
+
+        function createEarth(imgUrl) {
+            earthGroup.remove(placeholder);
+
+            const loader = new THREE.TextureLoader();
+            const texture = loader.load(imgUrl);
+            // 纹理设置：线性过滤，保证清晰
+            texture.colorSpace = THREE.SRGBColorSpace;
+
+            // 材质：Phong 材质 (光滑、反光，但没有物理置换)
+            const material = new THREE.MeshPhongMaterial({
+                map: texture,
+                color: 0xffffff,      // 纯白基色，不混入杂色
+                specular: 0x111111,   // 极低的反光，类似哑光纸或屏幕显示效果
+                shininess: 5,         // 低光泽度
+                flatShading: false
+            });
+
+            // 几何体：光滑球体
+            const geometry = new THREE.SphereGeometry(5, 64, 64);
+            earthMesh = new THREE.Mesh(geometry, material);
+            earthGroup.add(earthMesh);
+
+            // 添加淡淡的大气层 (可选，增加体积感)
+            createAtmosphere();
+        }
+
+        function createAtmosphere() {
+            const geometry = new THREE.SphereGeometry(5.2, 64, 64);
+            const material = new THREE.ShaderMaterial({
+                vertexShader: document.getElementById('vertexShader').textContent,
+                fragmentShader: document.getElementById('fragmentShader').textContent,
+                blending: THREE.AdditiveBlending,
+                side: THREE.BackSide,
+                transparent: true,
+                depthWrite: false
+            });
+            atmosphereMesh = new THREE.Mesh(geometry, material);
+            scene.add(atmosphereMesh);
+        }
+
+        // --- 星空背景 ---
+        const starGeo = new THREE.BufferGeometry();
+        const starCount = 2000;
+        const posArray = new Float32Array(starCount * 3);
+        for(let i=0; i<starCount*3; i++) {
+            posArray[i] = (Math.random()-0.5) * 600;
+        }
+        starGeo.setAttribute('position', new THREE.BufferAttribute(posArray, 3));
+        const starMat = new THREE.PointsMaterial({
+            color: 0xffffff, 
+            size: 0.5, 
+            transparent: true, 
+            opacity: 0.8 
+        });
+        const stars = new THREE.Points(starGeo, starMat);
+        scene.add(stars);
+
+        // --- 动画 ---
+        function animate() {
+            requestAnimationFrame(animate);
+            stars.rotation.y -= 0.0002; // 星空微动
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        animate();
+    </script>
+</body>
+</html>
